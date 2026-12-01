@@ -319,9 +319,12 @@ public sealed class RgbService : IDisposable
         // Velocidad exponencial: mucha finura en lo lento (1 % ≈ un ciclo cada 30 s, 100 % ≈ 1,4 por segundo)
         double freq = 0.033 * Math.Pow(2, s.Speed / 100.0 * 5.4);
         _phase = (_phase + dt * freq) % 1000;
-        double bri = Perceived(s.Brightness / 100.0);
+        // Un valor no válido (NaN) acabaría en negro sin avisar: se sustituye por uno razonable
+        double briRaw = double.IsFinite(s.Brightness) ? s.Brightness : 100;
+        double bri = Perceived(briRaw / 100.0);
         var c1 = Hex(s.Color1);
         var c2 = Hex(s.Color2);
+        if (!double.IsFinite(_phase)) _phase = 0;
 
         // Valores que cambian despacio (temperatura y carátula) se suavizan para no dar saltos
         var temp = CpuTemp?.Invoke() ?? 40;
@@ -379,11 +382,44 @@ public sealed class RgbService : IDisposable
                 _shown[d.Index] = target;
                 var cols = new Color[n];
                 for (int i = 0; i < n; i++)
-                    cols[i] = new Color((byte)Math.Clamp(Math.Round(target[i].r), 0, 255), (byte)Math.Clamp(Math.Round(target[i].g), 0, 255), (byte)Math.Clamp(Math.Round(target[i].b), 0, 255));
+                    cols[i] = new Color(ToByte(target[i].r), ToByte(target[i].g), ToByte(target[i].b));
                 _client.UpdateLeds(d.Index, cols);
+                _sent++;
+                if (_diagSample == null || d.Index == 0) _diagSample = $"#{cols[0].R:X2}{cols[0].G:X2}{cols[0].B:X2}";
             }
         }
         _staticSent = true;
+        _lastSendWall = DateTime.Now;
+        WriteDiagnostics(s, bri, c1);
+    }
+
+    /// <summary>Canal de color seguro: NaN o infinito nunca se convierten en 0 (negro) en silencio.</summary>
+    static byte ToByte(double v) => double.IsFinite(v) ? (byte)Math.Clamp(Math.Round(v), 0, 255) : (byte)0;
+
+    // ---------- Informe de estado (para diagnosticar sin tener que adivinar) ----------
+    long _sent;
+    string? _diagSample;
+    DateTime _lastSendWall, _lastDiag;
+
+    void WriteDiagnostics(LightingState s, double bri, (double r, double g, double b) c1)
+    {
+        if ((DateTime.Now - _lastDiag).TotalSeconds < 10) return;
+        _lastDiag = DateTime.Now;
+        try
+        {
+            var lines = new List<string>
+            {
+                $"OmniHub {AppInfo.Version} · {DateTime.Now:yyyy-MM-dd HH:mm:ss} · admin={IsAdmin} · segundo plano={Hub.Background}",
+                $"Conectado={_client?.Connected == true} ({Status}) · envíos={_sent} · último envío={_lastSendWall:HH:mm:ss}",
+                $"Efecto='{s.Effect}' · Color1={s.Color1} → ({c1.r:0},{c1.g:0},{c1.b:0}) · Brillo={s.Brightness} → factor {bri:0.###} · Velocidad={s.Speed}",
+                $"Prioridad={Settings.Current.LightingPriority} · Override={(Override is { } o ? $"({o.r},{o.g},{o.b})" : "no")} · Desactivados=[{string.Join(", ", s.DisabledDevices)}]",
+                $"Último color enviado (1.er LED): {_diagSample}",
+                "Dispositivos:",
+            };
+            foreach (var d in _devices) lines.Add($"  [{d.Index}] {d.Name} · {d.Leds.Length} LEDs · zonas: {string.Join(", ", d.Zones.Select(z => $"{z.Name}={z.LedCount}"))}");
+            File.WriteAllLines(Path.Combine(AppInfo.DataDir, "luces-estado.txt"), lines);
+        }
+        catch { }
     }
 
     static (double, double, double) Scale((double r, double g, double b) c, double k) => (c.r * k, c.g * k, c.b * k);
