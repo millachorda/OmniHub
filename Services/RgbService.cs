@@ -399,7 +399,8 @@ public sealed class RgbService : IDisposable
     // ---------- Informe de estado (para diagnosticar sin tener que adivinar) ----------
     long _sent;
     string? _diagSample;
-    DateTime _lastSendWall, _lastDiag;
+    DateTime _lastSendWall, _lastDiag, _lastDiagWrite;
+    string? _lastDiagKey;
 
     void WriteDiagnostics(LightingState s, double bri, (double r, double g, double b) c1)
     {
@@ -407,6 +408,16 @@ public sealed class RgbService : IDisposable
         _lastDiag = DateTime.Now;
         try
         {
+            // Solo se escribe al disco si algo cambia de verdad (o cada 30 min como señal de vida).
+            // En efectos animados el color cambia siempre, así que ahí no cuenta como cambio.
+            var key = string.Join("|", _client?.Connected == true, Status, Hub.Background, s.Effect, s.Color1, s.Color2, s.Brightness, s.Speed,
+                Settings.Current.LightingPriority, Override, string.Join(",", s.DisabledDevices),
+                s.Effect == "Estático" || s.Effect == "Apagado" ? _diagSample : "",
+                string.Join(";", _devices.Select(d => $"{d.Name}:{d.Leds.Length}")));
+            if (key == _lastDiagKey && (DateTime.Now - _lastDiagWrite).TotalMinutes < 30) return;
+            _lastDiagKey = key;
+            _lastDiagWrite = DateTime.Now;
+
             var lines = new List<string>
             {
                 $"OmniHub {AppInfo.Version} · {DateTime.Now:yyyy-MM-dd HH:mm:ss} · admin={IsAdmin} · segundo plano={Hub.Background}",
