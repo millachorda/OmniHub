@@ -66,27 +66,63 @@ public sealed class RgbService : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// Ninguna petición al módulo puede quedarse colgada: si en 3 s no responde (por ejemplo, porque aún
+    /// está detectando hardware), se da por perdida la conexión y el vigilante reconecta.
+    /// </summary>
+    static T Ask<T>(OpenRgbClient c, Func<OpenRgbClient, T> f, string what)
+    {
+        var task = Task.Run(() => f(c));
+        if (!task.Wait(3000))
+        {
+            Log($"El módulo de iluminación no respondió a «{what}» en 3 s");
+            try { c.Dispose(); } catch { } // desbloquea la petición colgada
+            throw new TimeoutException(what);
+        }
+        return task.Result;
+    }
+
+    static DateTime _lastLog;
+    public static void Log(string msg)
+    {
+        if ((DateTime.Now - _lastLog).TotalSeconds < 30) return; // sin llenar el registro
+        _lastLog = DateTime.Now;
+        try { File.AppendAllText(Path.Combine(AppInfo.DataDir, "errores.log"), $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] v{AppInfo.Version} Luces: {msg}\n"); } catch { }
+    }
+
     bool TryConnect()
     {
+        OpenRgbClient? c = null;
         try
         {
+            c = new OpenRgbClient("127.0.0.1", 6742, "OmniHub", true, 1500, 4);
+            // Esperar a que el módulo termine de detectar: el número de dispositivos tiene que dejar de cambiar.
+            // Pedirle datos a mitad de la detección puede dejar la respuesta colgada para siempre.
+            int n1 = Ask(c, x => x.GetControllerCount(), "contar dispositivos");
+            Thread.Sleep(1500);
+            int n2 = Ask(c, x => x.GetControllerCount(), "contar dispositivos");
+            if (n1 != n2 || n2 == 0) { c.Dispose(); Status = "Detectando dispositivos…"; return false; }
+            var devices = Ask(c, x => x.GetAllControllerData(), "leer dispositivos");
             lock (_lock)
             {
-                _client?.Dispose();
-                _client = new OpenRgbClient("127.0.0.1", 6742, "OmniHub", true, 1500, 4);
-                _devices = _client.GetAllControllerData();
-                _client.DeviceListUpdated += (_, _) => Task.Run(Refresh);
+                try { _client?.Dispose(); } catch { }
+                _client = c;
+                _devices = devices;
+                c.DeviceListUpdated += (_, _) => Task.Run(Refresh);
                 foreach (var d in _devices) SafeCustom(d.Index);
                 ApplyZoneSizes();
             }
             Status = $"{_devices.Length} dispositivo(s) RGB";
             _staticSent = false;
+            _fadeRequested = true;
             _connected = true;
             StartLoop();
             return true;
         }
-        catch
+        catch (Exception e)
         {
+            if (e is not System.Net.Sockets.SocketException) Log("Error al conectar: " + e.Message);
+            try { c?.Dispose(); } catch { }
             Status = "Sin conectar";
             return false;
         }
@@ -121,7 +157,7 @@ public sealed class RgbService : IDisposable
             }
         if (changed)
         {
-            _devices = _client.GetAllControllerData();
+            _devices = Ask(_client, x => x.GetAllControllerData(), "leer dispositivos tras redimensionar");
             foreach (var d in _devices) SafeCustom(d.Index);
             st.Save();
         }
@@ -140,10 +176,13 @@ public sealed class RgbService : IDisposable
     {
         try
         {
+            var c = _client;
+            if (c == null) return;
+            var devices = Ask(c, x => x.GetAllControllerData(), "refrescar dispositivos"); // fuera del candado: nunca bloquea los colores
             lock (_lock)
             {
-                if (_client == null) return;
-                _devices = _client.GetAllControllerData();
+                if (_client != c) return;
+                _devices = devices;
                 foreach (var d in _devices) SafeCustom(d.Index);
                 ApplyZoneSizes(); // los conectores ARGB llegan a 0 LEDs: sin esto los ventiladores se quedan apagados
             }
@@ -151,7 +190,7 @@ public sealed class RgbService : IDisposable
             _staticSent = false;
             _fadeRequested = true;
         }
-        catch { }
+        catch (Exception e) { _connected = false; Log("Error al refrescar: " + e.Message); }
     }
 
     void SafeCustom(int idx) { try { _client!.SetCustomMode(idx); } catch { } }
@@ -190,11 +229,11 @@ public sealed class RgbService : IDisposable
             if (now >= _nextCheck)
             {
                 _nextCheck = now + 3;
-                try { Watchdog(); } catch { }
+                try { Watchdog(); } catch { _connected = false; } // la próxima vuelta reconecta
             }
 
             try { Tick(now); }
-            catch { Status = "Conexión con el módulo de iluminación perdida; reconectando…"; _connected = false; }
+            catch (Exception e) { Status = "Conexión con el módulo de iluminación perdida; reconectando…"; _connected = false; Log("Error al enviar colores: " + e.Message); }
 
             if (_moving)
             {
@@ -234,7 +273,7 @@ public sealed class RgbService : IDisposable
         }
         // Dispositivos que el módulo ha terminado de detectar después de conectarnos
         int count;
-        lock (_lock) count = _client!.GetControllerCount();
+        count = Ask(_client!, x => x.GetControllerCount(), "comprobar dispositivos");
         if (count != _devices.Length) Refresh();
     }
 

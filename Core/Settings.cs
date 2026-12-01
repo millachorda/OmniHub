@@ -7,7 +7,7 @@ namespace OmniHub.Core;
 public static class AppInfo
 {
     public const string Name = "OmniHub";
-    public const string Version = "1.0.11";
+    public const string Version = "1.0.12";
     public const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OmniHub";
 
     public static string DefaultInstallDir =>
@@ -129,7 +129,12 @@ public class Settings
     public List<Profile> Profiles { get; set; } = new();
 
     static string FilePath => Path.Combine(AppInfo.DataDir, "settings.json");
-    static readonly JsonSerializerOptions Opts = new() { WriteIndented = true };
+    static readonly JsonSerializerOptions Opts = new()
+    {
+        WriteIndented = true,
+        // Un valor NaN/Infinito (p. ej. de un sensor) no debe impedir guardar todo lo demás
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals,
+    };
 
     public static Settings Current { get; private set; } = Load();
 
@@ -175,9 +180,28 @@ public class Settings
         }
     }
 
+    static readonly object SaveLock = new();
+
+    /// <summary>
+    /// Guardado seguro: un solo hilo a la vez (las luces y la interfaz guardan desde hilos distintos),
+    /// primero a un temporal y luego se sustituye (nunca queda a medias), y si falla queda apuntado.
+    /// </summary>
     public void Save()
     {
-        try { File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Opts)); } catch { }
+        lock (SaveLock)
+        {
+            try
+            {
+                var json = JsonSerializer.Serialize(this, Opts);
+                var tmp = FilePath + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, FilePath, true);
+            }
+            catch (Exception e)
+            {
+                try { File.AppendAllText(Path.Combine(AppInfo.DataDir, "errores.log"), $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] v{AppInfo.Version} No se pudieron guardar los ajustes: {e}\n\n"); } catch { }
+            }
+        }
     }
 }
 
